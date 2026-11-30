@@ -1,39 +1,89 @@
-version: '3.8'
+name: hermes
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
 
 services:
   db:
     image: postgres:15
     container_name: hermes_db
     restart: always
-    command: ["postgres", "-c", "timezone=${TZ:-America/Manaus}"]
+    security_opt:
+      - no-new-privileges:true
+    command: ["postgres", "-c", "timezone=${TZ:-America/Porto_Velho}"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
       POSTGRES_DB: ${POSTGRES_DB:-hermes}
-      TZ: ${TZ:-UTC}
+      TZ: ${TZ:-America/Porto_Velho}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      # Seguro: aceita conexões apenas via túnel SSH local da própria VPS
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data 
-      
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - rede_interna_banco
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-hermes}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 512M
+    logging: *default-logging
+
   redis:
     image: redis:alpine
     container_name: hermes_redis
     restart: always
-    ports:
-      - "${REDIS_PORT:-6379}:6379"
+    security_opt:
+      - no-new-privileges:true
+    # Configura a senha exigida pelos workers, persistência e política noeviction (ideal para filas BullMQ)
+    command: >
+      sh -c '
+      if [ -n "$$REDIS_PASSWORD" ]; then
+        redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD" --maxmemory 200mb --maxmemory-policy noeviction;
+      else
+        redis-server --appendonly yes --maxmemory 200mb --maxmemory-policy noeviction;
+      fi
+      '
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     volumes:
       - redisdata:/data
-      
+    networks:
+      - rede_interna_redis
+    healthcheck:
+      test: ["CMD-SHELL", "if [ -n \"$$REDIS_PASSWORD\" ]; then redis-cli -a \"$$REDIS_PASSWORD\" ping; else redis-cli ping; fi | grep PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+    logging: *default-logging
+
   api:
     profiles: ["prod"]
-    image: ${DOCKERHUB_USER}/hermes-api:${IMAGE_TAG:-latest}
+    image: ${DOCKERHUB_USER}/hermes-api:${IMAGE_TAG:-arm64}
     build:
       context: .
       dockerfile: dockerfile
     command: ["npm", "run", "start:api"]
     container_name: hermes_api
     restart: always
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - .env
     environment:
       POSTGRES_HOST: db
       POSTGRES_PORT: 5432
@@ -42,100 +92,195 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-hermes}
       REDIS_HOST: redis
       REDIS_PORT: 6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       PORT: 3001
-    env_file:
-      - .env
-    ports:
-      - "3001:3001"
     depends_on:
-      - db
-      - redis
-      
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - rede_interna_banco
+      - rede_interna_redis
+      - rede_proxy
+    labels:
+      - "traefik.enable=true"
+      # Obrigatório quando o container está em mais de uma rede Docker:
+      - "traefik.docker.network=rede_proxy"
+      - "traefik.http.services.api-olr-svc.loadbalancer.server.port=3001"
+      # Roteador Principal da API (apenas websecure, pois o Traefik já redireciona a porta 80 globalmente)
+      - "traefik.http.routers.api-olr.rule=Host(`api-hermes.olrsistemas.com.br`)"
+      - "traefik.http.routers.api-olr.entrypoints=websecure"
+      - "traefik.http.routers.api-olr.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.api-olr.service=api-olr-svc"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 512M
+    logging: *default-logging
+
   email-worker:
     profiles: ["prod"]
-    image: ${DOCKERHUB_USER}/hermes-api:${IMAGE_TAG:-latest}
+    image: ${DOCKERHUB_USER}/hermes-api:${IMAGE_TAG:-arm64}
     build:
       context: .
       dockerfile: dockerfile
     command: ["npm", "run", "start:worker"]
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     env_file:
       - .env
     environment:
       POSTGRES_HOST: db
       POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-hermes}
       REDIS_HOST: redis
       REDIS_PORT: 6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    networks:
+      - rede_interna_banco
+      - rede_interna_redis
+      - rede_saida_workers # Permite saída para a internet (Resend/SMTP) sem entrar na rede_proxy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 350M
+    logging: *default-logging
 
   system-worker:
     profiles: ["prod"]
-    image: ${DOCKERHUB_USER}/hermes-api:${IMAGE_TAG:-latest}
+    image: ${DOCKERHUB_USER}/hermes-api:${IMAGE_TAG:-arm64}
     build:
       context: .
       dockerfile: dockerfile
     command: ["npm", "run", "start:system-worker"]
     container_name: hermes_system_worker
     restart: always
+    security_opt:
+      - no-new-privileges:true
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     env_file:
       - .env
     environment:
       POSTGRES_HOST: db
       POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-hermes}
       REDIS_HOST: redis
       REDIS_PORT: 6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    networks:
+      - rede_interna_banco
+      - rede_interna_redis
+      - rede_saida_workers
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 350M
+    logging: *default-logging
 
   scaler:
     profiles: ["prod"]
-    image: ${DOCKERHUB_USER}/hermes-api:${IMAGE_TAG:-latest}
+    image: ${DOCKERHUB_USER}/hermes-api:${IMAGE_TAG:-arm64}
     build:
       context: .
       dockerfile: dockerfile
     command: ["npm", "run", "start:scaler"]
     container_name: hermes_scaler
     restart: always
+    security_opt:
+      - no-new-privileges:true
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
     env_file:
       - .env
     environment:
       REDIS_HOST: redis
       REDIS_PORT: 6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     volumes:
-      # Permite ao scaler falar com o Docker do HOST (para rodar 'docker compose --scale')
       - /var/run/docker.sock:/var/run/docker.sock
-      # Este diretório (onde está o docker-compose.yml + .env) montado dentro do scaler, como /deploy — é como ele acha o compose file pra escalar.
       - .:/deploy:ro
+    networks:
+      - rede_interna_redis
+      - rede_saida_workers
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+    logging: *default-logging
 
   frontend:
     profiles: ["prod"]
-    image: ${DOCKERHUB_USER}/hermes-front:${IMAGE_TAG:-latest}
+    image: ${DOCKERHUB_USER}/hermes-front:${IMAGE_TAG:-arm64}
     build:
       context: ../hermes-front
       dockerfile: dockerfile
       args:
-        - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-https://api.hermes.qa.fslab.dev}
+        - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-https://api-hermes.olrsistemas.com.br}
     container_name: hermes_front
     restart: always
-    ports:
-      - "3000:3000"
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       - api
     environment:
       - NODE_ENV=production
-      - INTERNAL_API_URL=http://api:3001
+      - INTERNAL_API_URL=http://hermes_api:3001
+    networks:
+      - rede_proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=rede_proxy"
+      - "traefik.http.services.app-olr-svc.loadbalancer.server.port=3000"
+      - "traefik.http.routers.app-olr.rule=Host(`hermes.olrsistemas.com.br`)"
+      - "traefik.http.routers.app-olr.entrypoints=websecure"
+      - "traefik.http.routers.app-olr.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.app-olr.service=app-olr-svc"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 350M
+    logging: *default-logging
 
 volumes:
   pgdata:
     name: hermes_pgdata
   redisdata:
     name: hermes_redisdata
+
+networks:
+  rede_proxy:
+    external: true
+  # Redes com "internal: true" bloqueiam qualquer comunicação direta com a internet externa:
+  rede_interna_banco:
+    name: hermes_rede_banco
+    driver: bridge
+    internal: true
+  rede_interna_redis:
+    name: hermes_rede_redis
+    driver: bridge
+    internal: true
+  # Rede bridge padrão para permitir que os workers façam chamadas HTTPS externas (ex: Resend/SMTP):
+  rede_saida_workers:
+    name: hermes_rede_workers
+    driver: bridge
